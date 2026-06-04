@@ -127,6 +127,11 @@ func (d *DBD) Provision(ctx caddy.Context) error {
 	}
 
 	d.db = db
+	d.logger.Info("dbd auth provider ready",
+		zap.String("driver", d.Driver),
+		zap.String("realm", d.Realm),
+		zap.Duration("query_timeout", time.Duration(d.QueryTimeout)))
+	d.logger.Debug("dbd configured query", zap.String("query", d.Query))
 	return nil
 }
 
@@ -144,34 +149,83 @@ func (d *DBD) Cleanup() error {
 func (d *DBD) Authenticate(w http.ResponseWriter, r *http.Request) (caddyauth.User, bool, error) {
 	username, password, ok := parseBasicAuth(r.Header.Get("Authorization"))
 	if !ok {
+		// Not an error: the client simply hasn't sent (valid) credentials yet.
+		// Logged at debug so a flood of anonymous requests doesn't spam logs.
+		d.logger.Debug("no usable basic auth credentials in request",
+			zap.String("remote_addr", r.RemoteAddr),
+			zap.Bool("authorization_header_present", r.Header.Get("Authorization") != ""))
 		return d.challenge(w)
 	}
 
+	start := time.Now()
 	hash, err := d.lookupHash(r.Context(), username)
+	elapsed := time.Since(start)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// Unknown user. Run a dummy bcrypt comparison to keep timing roughly
 		// constant between unknown users and wrong passwords, then reject.
+		d.logger.Debug("no row returned for user; rejecting",
+			zap.String("username", username), zap.Duration("query_duration", elapsed))
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return d.challenge(w)
 	case err != nil:
 		// A real database error is not an authentication decision; surface it
 		// so Caddy returns 500 rather than silently denying access.
 		d.logger.Error("dbd: credential lookup failed",
-			zap.String("username", username), zap.Error(err))
+			zap.String("username", username),
+			zap.Duration("query_duration", elapsed),
+			zap.Error(err))
 		return caddyauth.User{}, false, err
 	}
 
+	d.logger.Debug("credential row fetched",
+		zap.String("username", username),
+		zap.Duration("query_duration", elapsed),
+		zap.Int("stored_hash_len", len(hash)))
+
 	if len(hash) == 0 {
 		// Account exists but has no usable password (e.g. disabled).
+		d.logger.Debug("stored hash is empty; rejecting", zap.String("username", username))
 		return d.challenge(w)
 	}
 
-	if err := bcrypt.CompareHashAndPassword(hash, []byte(password)); err != nil {
+	if err := verifyPassword(hash, password); err != nil {
+		if errors.Is(err, errMismatch) {
+			// Ordinary wrong-password case.
+			d.logger.Debug("password mismatch; rejecting", zap.String("username", username))
+		} else {
+			// The stored value isn't a supported/valid hash (wrong column,
+			// plaintext password, CHAR() space-padding, truncated value,
+			// unsupported scheme, ...). This is a configuration/data problem,
+			// not a failed login, so it is logged at WARN even without debug.
+			d.logger.Warn("stored value is not a supported/valid password hash; check the query and password column",
+				zap.String("username", username),
+				zap.Int("stored_hash_len", len(hash)),
+				zap.String("stored_hash_prefix", hashPrefix(hash)),
+				zap.Error(err))
+		}
 		return d.challenge(w)
 	}
 
+	d.logger.Debug("authentication succeeded", zap.String("username", username))
 	return caddyauth.User{ID: username}, true, nil
+}
+
+// hashPrefix returns the crypt-style scheme identifier of a stored value (e.g.
+// "$2a$" for bcrypt, "$apr1$" for Apache MD5) for diagnostics, without revealing
+// the salt or hash body. A redacted descriptor is returned when the value isn't
+// a recognizable "$scheme$..." hash.
+func hashPrefix(hash []byte) string {
+	if len(hash) == 0 {
+		return "(empty)"
+	}
+	s := string(hash)
+	if s[0] == '$' {
+		if i := strings.IndexByte(s[1:], '$'); i >= 0 {
+			return s[:i+2] // include the surrounding '$' markers, e.g. "$apr1$"
+		}
+	}
+	return "(not-hashed)"
 }
 
 // lookupHash runs the configured query and returns the stored bcrypt hash for

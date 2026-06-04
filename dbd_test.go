@@ -95,6 +95,24 @@ func TestAuthenticate_WrongPassword(t *testing.T) {
 	}
 }
 
+func TestAuthenticate_MalformedHash(t *testing.T) {
+	// Password column holds plaintext (or otherwise non-bcrypt) data — a common
+	// misconfiguration. It must be rejected, not error, and not match.
+	d, mock := newTestDBD(t)
+	mock.ExpectQuery("SELECT password").
+		WithArgs("alice").
+		WillReturnRows(sqlmock.NewRows([]string{"password"}).AddRow("plaintextpw"))
+
+	rec := httptest.NewRecorder()
+	_, ok, err := d.Authenticate(rec, basicReq("alice", "plaintextpw"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
+		t.Fatalf("expected authentication to fail when stored value is not bcrypt")
+	}
+}
+
 func TestAuthenticate_UnknownUser(t *testing.T) {
 	d, mock := newTestDBD(t)
 	mock.ExpectQuery("SELECT password").
